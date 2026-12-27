@@ -66,6 +66,10 @@ export class MerkleSumTree extends Base {
     this.leaves = leaves
     this.hashFn = hashFn
 
+    if (!Array.isArray(leaves) || leaves.length === 0) {
+      throw new Error('leaves must be an array with at least one leaf')
+    }
+
     MerkleSumTree.checkConsecutive(leaves)
 
     this.buckets = []

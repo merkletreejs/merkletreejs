@@ -69,6 +69,9 @@ export class MerkleTree extends Base {
   // False while the layers are being computed, and after a hash function or
   // concatenator has thrown. Only complete layers are updated in place.
   private layersComplete: boolean = false
+  // Number of leaves the caller gave. With fillDefaultHash, `leaves` also
+  // holds the fill values after them.
+  private unfilledLeafCount: number = 0
 
   /**
    * @desc Constructs a Merkle Tree.
@@ -139,7 +142,7 @@ export class MerkleTree extends Base {
     }
 
     this.hashFn = this.bufferifyFn(hashFn)
-    this.processLeaves(leaves)
+    this.processLeaves(this.hashLeaves ? leaves.map(this.hashFn) : leaves)
   }
 
   public getOptions () {
@@ -155,17 +158,16 @@ export class MerkleTree extends Base {
     }
   }
 
+  // Builds the tree from `leaves`. They are the caller's leaves, already
+  // hashed when the hashLeaves option is set, and without fill values.
   private processLeaves (leaves: TLeaf[]) {
-    if (this.hashLeaves) {
-      leaves = leaves.map(this.hashFn)
-    }
-
     this.leafLookup = null
     this.leaves = leaves.map(this.bufferify)
     if (this.sortLeaves) {
       this.leaves = this.leaves.sort(Buffer.compare)
     }
 
+    this.unfilledLeafCount = this.leaves.length
     if (this.fillDefaultHash) {
       for (let i = this.leaves.length; i < Math.pow(2, Math.ceil(Math.log2(this.leaves.length))); i++) {
         this.leaves.push(this.bufferify(this.fillDefaultHash(i, this.hashFn)))
@@ -173,6 +175,11 @@ export class MerkleTree extends Base {
     }
 
     this.createHashes(this.leaves)
+  }
+
+  // The caller's leaves, as a new array without the fill values.
+  private unfilledLeaves (): TLeaf[] {
+    return this.leaves.slice(0, this.unfilledLeafCount)
   }
 
   // Returns the parent of the pair that starts at even index `i`.
@@ -217,6 +224,15 @@ export class MerkleTree extends Base {
     return this.isBitcoinTree ? reverse(this.hashFn(hash)) : hash
   }
 
+  // Number of leaves that are hashed in pairs to make the second layer. In a
+  // complete tree whose leaf count is not a power of two, the leaves after
+  // them move up one layer as they are.
+  private pairedLeafCount (leafCount: number): number {
+    return this.complete && !Number.isInteger(Math.log2(leafCount))
+      ? (2 * leafCount) - (2 ** Math.ceil(Math.log2(leafCount)))
+      : leafCount
+  }
+
   private createHashes (nodes: any[]) {
     this.layersComplete = false
     this.layers = [nodes]
@@ -227,9 +243,7 @@ export class MerkleTree extends Base {
 
       this.layers.push(layer)
 
-      const layerLimit = this.complete && layerIndex === 1 && !Number.isInteger(Math.log2(nodes.length))
-        ? (2 * nodes.length) - (2 ** Math.ceil(Math.log2(nodes.length)))
-        : nodes.length
+      const layerLimit = layerIndex === 1 ? this.pairedLeafCount(nodes.length) : nodes.length
 
       for (let i = 0; i < nodes.length; i += 2) {
         if (i >= layerLimit) {
@@ -251,7 +265,7 @@ export class MerkleTree extends Base {
   // True when a change to one leaf only changes the nodes on its path to the
   // root, so the other nodes can be kept.
   private canRehashPath (): boolean {
-    return this.layersComplete && this.layers[0] === this.leaves && !this.hashLeaves && !this.sortLeaves && !this.complete
+    return this.layersComplete && this.layers[0] === this.leaves && !this.sortLeaves && !this.complete
   }
 
   // Recomputes the nodes above leaf `index`. `layers[0]` must already hold the
@@ -283,10 +297,6 @@ export class MerkleTree extends Base {
 
   // Makes `this.leaves` and `this.layers` safe to change in place. A caller
   // that holds arrays from getLeaves() or getLayers() keeps the old ones.
-  private isConcatSpreadable (value: any): boolean {
-    return value !== null && value !== undefined && !!value[Symbol.isConcatSpreadable]
-  }
-
   private unshareArrays () {
     if (!this.arraysShared) {
       return
@@ -314,22 +324,36 @@ export class MerkleTree extends Base {
    *```
    */
   addLeaf (leaf: TLeaf, shouldHash: boolean = false) {
-    if (shouldHash) {
+    if (shouldHash || this.hashLeaves) {
       leaf = this.hashFn(leaf)
     }
 
-    if (this.canRehashPath() && !this.fillDefaultHash && !Array.isArray(leaf) && !this.isConcatSpreadable(leaf)) {
-      const node = this.bufferify(leaf)
-      if (Buffer.isBuffer(node)) {
+    const node = this.bufferify(leaf)
+    const count = this.unfilledLeafCount
+    if (this.canRehashPath() && Buffer.isBuffer(node)) {
+      if (count < this.leaves.length) {
+        // the new leaf takes the place of a fill value
+        this.unshareArrays()
+        this.leafLookup = null
+        this.leaves[count] = node
+        this.unfilledLeafCount = count + 1
+        this.rehashPath(this.layers, count)
+        return
+      }
+
+      if (!this.fillDefaultHash) {
         this.unshareArrays()
         this.leafLookup = null
         this.leaves.push(node)
-        this.rehashPath(this.layers, this.leaves.length - 1)
+        this.unfilledLeafCount = count + 1
+        this.rehashPath(this.layers, count)
         return
       }
     }
 
-    this.processLeaves(this.leaves.concat(leaf))
+    const leaves = this.unfilledLeaves()
+    leaves.push(node)
+    this.processLeaves(leaves)
   }
 
   /**
@@ -343,43 +367,49 @@ export class MerkleTree extends Base {
    *```
    */
   addLeaves (leaves: TLeaf[], shouldHash: boolean = false) {
-    if (shouldHash) {
+    if (!Array.isArray(leaves)) {
+      throw new Error('leaves must be an array')
+    }
+
+    if (shouldHash || this.hashLeaves) {
       leaves = leaves.map(this.hashFn)
+    }
+
+    const nodes: any[] = []
+    let allBuffers = true
+    for (let i = 0; i < leaves.length; i++) {
+      nodes.push(this.bufferify(leaves[i]))
+      allBuffers = allBuffers && Buffer.isBuffer(nodes[i])
     }
 
     // Appending k leaves one at a time costs about k * depth hashes.
     // A full rebuild costs about one hash per leaf.
+    const total = this.unfilledLeafCount + nodes.length
     if (
-      this.canRehashPath() && !this.fillDefaultHash && Array.isArray(leaves) &&
-      leaves.length > 0 && leaves.length * (Math.log2(this.leaves.length + leaves.length) + 1) < this.leaves.length + leaves.length
+      this.canRehashPath() && !this.fillDefaultHash && allBuffers &&
+      nodes.length > 0 && nodes.length * (Math.log2(total) + 1) < total
     ) {
-      const nodes = leaves.map(this.bufferify)
-      let allBuffers = true
-      for (let i = 0; i < nodes.length; i++) {
-        allBuffers = allBuffers && Buffer.isBuffer(nodes[i])
-      }
-
-      if (allBuffers) {
-        this.unshareArrays()
-        this.leafLookup = null
-        let i = 0
-        try {
-          for (; i < nodes.length; i++) {
-            this.leaves.push(nodes[i])
-            this.rehashPath(this.layers, this.leaves.length - 1)
-          }
-        } finally {
-          // If a hash threw, keep every new leaf, as a full rebuild does. The
-          // layers are then incomplete and the next change rebuilds them.
-          for (i++; i < nodes.length; i++) {
-            this.leaves.push(nodes[i])
-          }
+      this.unshareArrays()
+      this.leafLookup = null
+      let i = 0
+      try {
+        for (; i < nodes.length; i++) {
+          this.leaves.push(nodes[i])
+          this.unfilledLeafCount = this.leaves.length
+          this.rehashPath(this.layers, this.leaves.length - 1)
         }
-        return
+      } finally {
+        // If a hash threw, keep every new leaf, as a full rebuild does. The
+        // layers are then incomplete and the next change rebuilds them.
+        for (i++; i < nodes.length; i++) {
+          this.leaves.push(nodes[i])
+        }
+        this.unfilledLeafCount = this.leaves.length
       }
+      return
     }
 
-    this.processLeaves(this.leaves.concat(leaves))
+    this.processLeaves(this.unfilledLeaves().concat(nodes))
   }
 
   /**
@@ -395,9 +425,11 @@ export class MerkleTree extends Base {
     if (Array.isArray(values)) {
       if (this.hashLeaves) {
         values = values.map(this.hashFn)
-        if (this.sortLeaves) {
-          values = values.sort(Buffer.compare)
-        }
+      }
+
+      if (this.sortLeaves) {
+        // the binary search in bufferIndexOf needs sorted values
+        values = values.slice().sort(Buffer.compare)
       }
 
       if (!this.sortLeaves && values.length >= 16 && values.every(Buffer.isBuffer)) {
@@ -423,10 +455,14 @@ export class MerkleTree extends Base {
       throw new Error(`"${index}" is not a valid leaf index. Expected to be [0, ${this.getLeafCount() - 1}]`)
     }
 
-    this.leafLookup = null
-    const result = this.leaves.splice(index, 1)
-    this.processLeaves(this.leaves)
-    return result[0]
+    const removed = this.leaves[index]
+    const leaves = this.unfilledLeaves()
+    if (index < leaves.length) {
+      leaves.splice(index, 1)
+    }
+
+    this.processLeaves(leaves)
+    return removed
   }
 
   updateLeaf (index: number, value: Buffer, shouldHash: boolean = false): void {
@@ -434,26 +470,23 @@ export class MerkleTree extends Base {
       throw new Error(`"${index}" is not a valid leaf index. Expected to be [0, ${this.getLeafCount() - 1}]`)
     }
 
-    if (shouldHash) value = this.hashFn(value)
-    this.leafLookup = null
-    this.leaves[index] = value
+    if (shouldHash || this.hashLeaves) value = this.hashFn(value)
 
-    const count = this.leaves.length
-    if (
-      this.canRehashPath() && Number.isInteger(index) &&
-      (!this.fillDefaultHash || this.isPowOf2(count))
-    ) {
-      const node = this.bufferify(value)
-      if (Buffer.isBuffer(node)) {
-        this.unshareArrays()
-        this.leafLookup = null
-        this.leaves[index] = node
-        this.rehashPath(this.layers, index)
-        return
-      }
+    const node = this.bufferify(value)
+    // a fill value that is updated becomes one of the caller's leaves
+    const count = Math.max(this.unfilledLeafCount, index + 1)
+    if (this.canRehashPath() && Buffer.isBuffer(node)) {
+      this.unshareArrays()
+      this.leafLookup = null
+      this.leaves[index] = node
+      this.unfilledLeafCount = count
+      this.rehashPath(this.layers, index)
+      return
     }
 
-    this.processLeaves(this.leaves)
+    const leaves = this.leaves.slice(0, count)
+    leaves[index] = node
+    this.processLeaves(leaves)
   }
 
   /**
@@ -798,7 +831,6 @@ export class MerkleTree extends Base {
       throw new Error('leaf is required')
     }
     leaf = this.bufferify(leaf)
-    const proof = []
 
     if (!Number.isInteger(index)) {
       index = -1
@@ -830,21 +862,46 @@ export class MerkleTree extends Base {
       return []
     }
 
+    return this.getProofAtIndex(index)
+  }
+
+  // The proof for the leaf at `index`: the node beside each node on the way
+  // from that leaf to the root.
+  // `items`, when given, holds the proof items already made for each layer,
+  // so the proofs of many leaves share them.
+  private getProofAtIndex (index: number, items?: any[][]): {position: 'left' | 'right', data: Buffer}[] {
+    const proof = []
+    const pairedLeafCount = this.pairedLeafCount(this.leaves.length)
     for (let i = 0; i < this.layers.length; i++) {
       const layer = this.layers[i]
+      if (i === 0 && index >= pairedLeafCount) {
+        // In a complete tree the last leaves move up one layer without a pair.
+        index = pairedLeafCount / 2 + (index - pairedLeafCount)
+        continue
+      }
+
       const isRightNode = index % 2
-      const pairIndex = (isRightNode ? index - 1
-        : this.isBitcoinTree && index === layer.length - 1 && i < this.layers.length - 1
-          // Proof Generation for Bitcoin Trees
-          ? index
-          // Proof Generation for Non-Bitcoin Trees
-          : index + 1)
+      // A Bitcoin tree hashes a lonely node with itself, and the proof holds
+      // that node. A duplicateOdd tree does the same hash, but its proof has
+      // no item for it: the proof starts from the hash of the node with itself.
+      const isPairedWithItself = this.isBitcoinTree && index === layer.length - 1 && i < this.layers.length - 1
+      const pairIndex = isRightNode ? index - 1 : isPairedWithItself ? index : index + 1
 
       if (pairIndex < layer.length) {
-        proof.push({
-          position: isRightNode ? 'left' : 'right',
-          data: layer[pairIndex]
-        })
+        let item = items && items[i] && items[i][pairIndex]
+        if (!item) {
+          item = {
+            position: isRightNode ? 'left' : 'right',
+            data: layer[pairIndex]
+          }
+          if (items) {
+            if (!items[i]) {
+              items[i] = []
+            }
+            items[i][pairIndex] = item
+          }
+        }
+        proof.push(item)
       }
 
       // set index to parent index
@@ -888,9 +945,11 @@ export class MerkleTree extends Base {
    *```
    */
   getProofs ():any[] {
-    const proof = []; const proofs = []
-
-    this.getProofsDFS(this.layers.length - 1, 0, proof, proofs)
+    const proofs = []
+    const items: any[][] = []
+    for (let index = 0; index < this.leaves.length; index++) {
+      proofs.push(this.getProofAtIndex(index, items))
+    }
 
     return proofs
   }
@@ -950,7 +1009,7 @@ export class MerkleTree extends Base {
    *```
    */
   getHexProofs ():string[] {
-    return this.getProofs().map(item => this.bufferToHex(item.data))
+    return this.getProofs().map(proof => proof.map(item => this.bufferToHex(item.data)))
   }
 
   /**
@@ -1075,7 +1134,10 @@ export class MerkleTree extends Base {
 
     options = Object.assign({}, parsed.options || {}, options)
 
-    return new MerkleTree(parsed.leaves, hashFn, options)
+    // The stored leaves are already hashed, and already hold the fill values.
+    const tree = new MerkleTree(parsed.leaves, hashFn, Object.assign({}, options, { hashLeaves: false }))
+    tree.hashLeaves = !!options.hashLeaves
+    return tree
   }
 
   /**
@@ -1427,6 +1489,9 @@ export class MerkleTree extends Base {
         buffers.push(reverse(hash))
 
         buffers[isLeftNode ? 'unshift' : 'push'](reverse(data))
+        if (this.sortPairs) {
+          buffers.sort(Buffer.compare)
+        }
 
         hash = this.hashFn(this.concatenator(buffers))
         hash = reverse(this.hashFn(hash))
@@ -1472,6 +1537,10 @@ export class MerkleTree extends Base {
    *```
    */
   verifyMultiProof (root: Buffer | string, proofIndices: number[], proofLeaves: Buffer[] | string[], leavesCount: number, proof: Buffer[] | string[]):boolean {
+    if (!this.isValidMultiProofInput(proofIndices, proofLeaves, leavesCount, proof)) {
+      return false
+    }
+
     const isUneven = this.isUnevenTree()
     if (isUneven) {
       // TODO: combine these functions and simplify
@@ -1568,6 +1637,29 @@ export class MerkleTree extends Base {
     return !proofIndices.length || (({}).hasOwnProperty.call(tree, 1) && tree[1].equals(root))
   }
 
+  // A multiproof names each leaf once, by an index inside the tree. Indices
+  // outside the tree, or given twice, let a proof put a node above a leaf and
+  // replace it.
+  private isValidMultiProofInput (indices: any, leaves: any, leavesCount: any, proof: any): boolean {
+    if (!Array.isArray(indices) || !Array.isArray(leaves) || !Array.isArray(proof)) {
+      return false
+    }
+
+    if (!Number.isInteger(leavesCount) || leavesCount < 1 || indices.length < 1 || indices.length !== leaves.length) {
+      return false
+    }
+
+    const seen = new Set<number>()
+    for (const index of indices) {
+      if (!Number.isInteger(index) || index < 0 || index >= leavesCount || seen.has(index)) {
+        return false
+      }
+      seen.add(index)
+    }
+
+    return true
+  }
+
   verifyMultiProofWithFlags (
     root: Buffer | string,
     leaves: TLeaf[],
@@ -1579,6 +1671,18 @@ export class MerkleTree extends Base {
     proofs = (proofs as any[]).map(this.bufferify) as Buffer[]
     const leavesLen = leaves.length
     const totalHashes = proofFlag.length
+
+    // Every hash uses up two values and makes one, and only the root is left
+    // at the end. Without this check, leaves or proof items can go unused.
+    if (!Array.isArray(proofFlag) || leavesLen + proofs.length !== totalHashes + 1) {
+      return false
+    }
+
+    if (totalHashes === 0) {
+      const only: any = leavesLen > 0 ? leaves[0] : proofs[0]
+      return Buffer.isBuffer(only) && Buffer.isBuffer(root) && only.equals(root)
+    }
+
     const hashes : Buffer[] = []
     let leafPos = 0
     let hashPos = 0
@@ -1709,6 +1813,7 @@ export class MerkleTree extends Base {
     this.leafLookup = null
     this.arraysShared = false
     this.layersComplete = false
+    this.unfilledLeafCount = 0
   }
 
   /**
@@ -1769,7 +1874,7 @@ export class MerkleTree extends Base {
   }
 
   isValidLeafIndex (idx: number): boolean {
-    return idx >= 0 && idx < this.getLeafCount()
+    return Number.isInteger(idx) && idx >= 0 && idx < this.getLeafCount()
   }
 
   private calculateRootForUnevenTree (leafIndices: number[], leafHashes: any[], totalLeavesCount: number, proofHashes: any[]) {
