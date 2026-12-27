@@ -200,3 +200,63 @@ test('verify accepts a proof only when it is a real path from a node to the root
   t.equal(failures, 0, `${proofs} proofs, ${accepted} accepted`)
   t.end()
 })
+
+test('verifyMultiProofWithFlags accepts leaves only when every one is a node of the tree', t => {
+  // Every input of up to 2 leaves, 2 proof items and 3 flags, built from every
+  // node of the tree and one value that is not in the tree, for every sorted
+  // tree of up to 4 leaves. formal/MerkleProofSoundness.tla has the proof for
+  // trees and inputs of any size.
+  let inputs = 0
+  let accepted = 0
+  let failures = 0
+
+  for (let count = 1; count <= 4; count++) {
+    const leaves = []
+    for (let i = 0; i < count; i++) leaves.push(leaf(i))
+    const tree = build(leaves, { sortPairs: true }, makeHash())
+    const root = tree.getRoot()
+    const nodes = new Set()
+    const values = [Buffer.from('eeeeeeee00000000', 'hex')]
+    for (const layer of tree.getLayers()) {
+      for (const node of layer) {
+        if (!nodes.has(key(node))) {
+          nodes.add(key(node))
+          values.push(node)
+        }
+      }
+    }
+
+    const lists = max => {
+      let all = [[]]
+      let last = [[]]
+      for (let length = 1; length <= max; length++) {
+        const next = []
+        for (const list of last) {
+          for (const value of values) next.push(list.concat([value]))
+        }
+        all = all.concat(next)
+        last = next
+      }
+      return all
+    }
+
+    const flagLists = [[true], [false], [true, true], [true, false], [false, true], [false, false]]
+    for (let mask = 0; mask < 8; mask++) flagLists.push([!!(mask & 1), !!(mask & 2), !!(mask & 4)])
+
+    for (const proofLeaves of lists(2)) {
+      for (const proof of lists(2)) {
+        for (const proofFlags of flagLists) {
+          inputs++
+          if (tree.verifyMultiProofWithFlags(root, proofLeaves, proof, proofFlags)) {
+            accepted++
+            if (!proofLeaves.every(value => nodes.has(key(value)))) failures++
+          }
+        }
+      }
+    }
+  }
+
+  t.ok(accepted > 0, `${accepted} of ${inputs} inputs accepted`)
+  t.equal(failures, 0)
+  t.end()
+})

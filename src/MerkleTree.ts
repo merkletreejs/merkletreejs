@@ -1683,15 +1683,45 @@ export class MerkleTree extends Base {
       return Buffer.isBuffer(only) && Buffer.isBuffer(root) && only.equals(root)
     }
 
+    // formal/MerkleQueues.tla follows this loop. With the checks here, every
+    // leaf is hashed, and every hash but the last goes into a later hash.
     const hashes : Buffer[] = []
     let leafPos = 0
     let hashPos = 0
     let proofPos = 0
     for (let i = 0; i < totalHashes; i++) {
-      const bufA: Buffer = proofFlag[i] ? (leafPos < leavesLen ? leaves[leafPos++] : hashes[hashPos++]) : proofs[proofPos++]
-      const bufB : Buffer = leafPos < leavesLen ? leaves[leafPos++] : hashes[hashPos++]
+      let bufA: Buffer
+      if (!proofFlag[i]) {
+        if (proofPos >= proofs.length) {
+          return false
+        }
+        bufA = proofs[proofPos++] as Buffer
+      } else if (leafPos < leavesLen) {
+        bufA = leaves[leafPos++]
+      } else {
+        // only a hash that is already computed can be used
+        if (hashPos >= i) {
+          return false
+        }
+        bufA = hashes[hashPos++]
+      }
+
+      let bufB: Buffer
+      if (leafPos < leavesLen) {
+        bufB = leaves[leafPos++]
+      } else {
+        if (hashPos >= i) {
+          return false
+        }
+        bufB = hashes[hashPos++]
+      }
+
       const buffers = [bufA, bufB].sort(Buffer.compare)
       hashes[i] = this.hashFn(this.concatenator(buffers))
+    }
+
+    if (proofPos !== proofs.length) {
+      return false
     }
 
     return Buffer.compare(hashes[totalHashes - 1], root) === 0
