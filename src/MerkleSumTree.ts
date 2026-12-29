@@ -66,6 +66,10 @@ export class MerkleSumTree extends Base {
     this.leaves = leaves
     this.hashFn = hashFn
 
+    if (!Array.isArray(leaves) || leaves.length === 0) {
+      throw new Error('leaves must be an array with at least one leaf')
+    }
+
     MerkleSumTree.checkConsecutive(leaves)
 
     this.buckets = []
@@ -80,10 +84,10 @@ export class MerkleSumTree extends Base {
 
     while (buckets.length !== 1) {
       const newBuckets = []
-      while (buckets.length) {
-        if (buckets.length >= 2) {
-          const b1 = buckets.shift()
-          const b2 = buckets.shift()
+      for (let i = 0; i < buckets.length; i += 2) {
+        if (i + 1 < buckets.length) {
+          const b1 = buckets[i]
+          const b2 = buckets[i + 1]
           const size = b1.size + b2.size
           const hashed = this.hashFn(Buffer.concat([this.sizeToBuffer(b1.size), this.bufferify(b1.hashed), this.sizeToBuffer(b2.size), this.bufferify(b2.hashed)]))
           const b = new Bucket(size, hashed)
@@ -93,7 +97,7 @@ export class MerkleSumTree extends Base {
           b2.left = b1
           newBuckets.push(b)
         } else {
-          newBuckets.push(buckets.shift())
+          newBuckets.push(buckets[i])
         }
       }
       buckets = newBuckets

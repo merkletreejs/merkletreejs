@@ -116,3 +116,8 @@ dist
 merkletree.js
 *.txt
 *.secrets
+
+# TLA+ tool files #
+###################
+.tlacache
+states

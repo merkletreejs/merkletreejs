@@ -204,29 +204,50 @@ export class Base {
       throw new Error(`bufferifyFn expects a function, received: ${typeof f}`)
     }
 
+    // A crypto-js hash function needs its input as a WordArray, and the result
+    // of calling it with a Buffer is thrown away. After `f` has returned a
+    // crypto-js WordArray for one Buffer, do not call it with a Buffer again.
+    // Any other result, such as undefined, does not change how `f` is called.
+    let needsWordArray = false
+
     return (value: any): Buffer => {
-      const v = f(value)
-      if (Buffer.isBuffer(v)) {
-        return v
+      if (!(needsWordArray && Buffer.isBuffer(value))) {
+        const v = f(value)
+        if (Buffer.isBuffer(v)) {
+          return v
+        }
+
+        if (Base.isHexString(v)) {
+          const hexString = v.replace('0x', '')
+          const paddedHexString = hexString.length % 2 ? '0' + hexString : hexString
+          return Buffer.from(paddedHexString, 'hex')
+        }
+
+        if (typeof v === 'string') {
+          return Buffer.from(v)
+        }
+
+        if (typeof v === 'bigint') {
+          const hexString = v.toString(16).length % 2 ? '0' + v.toString(16) : v.toString(16)
+          return Buffer.from(hexString, 'hex')
+        }
+
+        if (ArrayBuffer.isView(v)) {
+          return Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+        }
+
+        if (Buffer.isBuffer(value) && Base.isPlainWordArray(v)) {
+          needsWordArray = true
+        }
       }
 
-      if (Base.isHexString(v)) {
-        const hexString = v.replace('0x', '')
-        const paddedHexString = hexString.length % 2 ? '0' + hexString : hexString
-        return Buffer.from(paddedHexString, 'hex')
-      }
+      if (Buffer.isBuffer(value)) {
+        const result = f(Base.bufferToWordArray(value))
+        if (Base.isPlainWordArray(result)) {
+          return Base.wordArrayToBuffer(result)
+        }
 
-      if (typeof v === 'string') {
-        return Buffer.from(v)
-      }
-
-      if (typeof v === 'bigint') {
-        const hexString = v.toString(16).length % 2 ? '0' + v.toString(16) : v.toString(16)
-        return Buffer.from(hexString, 'hex')
-      }
-
-      if (ArrayBuffer.isView(v)) {
-        return Buffer.from(v.buffer, v.byteOffset, v.byteLength)
+        return Buffer.from(result.toString(CryptoJS.enc.Hex), 'hex')
       }
 
       // crypto-js support
@@ -237,6 +258,48 @@ export class Base {
         'hex'
       )
     }
+  }
+
+  // Same words and sigBytes as CryptoJS.enc.Hex.parse(value.toString('hex')).
+  private static bufferToWordArray (value: Buffer): any {
+    const length = value.length
+    const words: number[] = []
+    let i = 0
+    for (; i + 4 <= length; i += 4) {
+      words.push(value.readInt32BE(i))
+    }
+
+    if (i < length) {
+      let word = 0
+      for (let shift = 24; i < length; i++, shift -= 8) {
+        word |= value[i] << shift
+      }
+      words.push(word)
+    }
+
+    const WordArrayInit: any = CryptoJS.lib.WordArray.init
+    return new WordArrayInit(words, length)
+  }
+
+  // True for a WordArray of this crypto-js copy that still has its own toString.
+  private static isPlainWordArray (value: any): boolean {
+    return typeof value === 'object' && value !== null &&
+      Object.prototype.isPrototypeOf.call(CryptoJS.lib.WordArray, value) &&
+      value.toString === CryptoJS.lib.WordArray.toString &&
+      Array.isArray(value.words) &&
+      Number.isInteger(value.sigBytes) && value.sigBytes >= 0
+  }
+
+  // Same bytes as Buffer.from(value.toString(CryptoJS.enc.Hex), 'hex').
+  private static wordArrayToBuffer (value: any): Buffer {
+    const words = value.words
+    const length = value.sigBytes
+    const buffer = Buffer.allocUnsafe(length)
+    for (let i = 0; i < length; i++) {
+      buffer[i] = (words[i >>> 2] >>> (24 - (i % 4) * 8)) & 0xff
+    }
+
+    return buffer
   }
 
   bigNumberify (value: any): BigInt {

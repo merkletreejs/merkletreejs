@@ -135,7 +135,7 @@ export class IncrementalMerkleTree extends Base {
   }
 
   getMaxLeaves (): number {
-    return this.depth ** this.arity
+    return this.arity ** this.depth
   }
 
   indexOf (leaf: any): number {
@@ -199,18 +199,20 @@ export class IncrementalMerkleTree extends Base {
 
   getLayersAsObject ():any {
     const layers: any[] = this.getLayers().map((layer: any) => layer.map((value: any) => this.bufferToHex(this.bufferify(value), false)))
+    // `objs` is a queue. `head` is the index of its first item.
     const objs = []
+    let head = 0
     for (let i = 0; i < layers.length; i++) {
       const arr = []
       for (let j = 0; j < layers[i].length; j++) {
         const obj = { [layers[i][j]]: null }
-        if (objs.length) {
+        if (head < objs.length) {
           obj[layers[i][j]] = {}
-          const a = objs.shift()
+          const a = objs[head++]
           const akey = Object.keys(a)[0]
           obj[layers[i][j]][akey] = a[akey]
-          if (objs.length) {
-            const b = objs.shift()
+          if (head < objs.length) {
+            const b = objs[head++]
             const bkey = Object.keys(b)[0]
             obj[layers[i][j]][bkey] = b[bkey]
           }
@@ -219,10 +221,12 @@ export class IncrementalMerkleTree extends Base {
         arr.push(obj)
       }
 
-      objs.push(...arr)
+      for (let j = 0; j < arr.length; j++) {
+        objs.push(arr[j])
+      }
     }
 
-    return objs[0]
+    return objs[head]
   }
 
   computeRoot () {
